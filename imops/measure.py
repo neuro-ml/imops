@@ -29,7 +29,6 @@ def _fast_label(
     num_threads: int,
 ) -> Tuple[np.ndarray, int, np.ndarray]:
     """Returns the labeled image, the number of components and, if needed, their sizes. Needs ndim <= 3."""
-    one_value = image.dtype == bool and background in (0, 1)
     if image.dtype == bool:
         image = image.view(np.uint8)
     if image.dtype == np.float16:
@@ -42,6 +41,9 @@ def _fast_label(
         background = np.array(background, dtype=image.dtype).view(unsigned)[()]
         image = image.view(unsigned)
 
+    # The missing axes have one voxel each, so they add no neighbors
+    if connectivity == image.ndim:
+        connectivity = 3
     num_threads = min(num_threads, max(1, image.size // MIN_VOXELS_PER_THREAD))
 
     permutation = get_c_contiguous_permutaion(image)
@@ -49,7 +51,11 @@ def _fast_label(
         permutation = np.arange(image.ndim)
     image = np.ascontiguousarray(np.transpose(image, permutation))
 
-    components = _find_components(image[(None,) * (3 - image.ndim)], background, one_value, connectivity, num_threads)
+    volume = image.reshape((1,) * (3 - image.ndim) + image.shape)
+    # Masks come in all types, and other images are told from them by the first few rows
+    components = _find_components(volume, background, True, connectivity, num_threads)
+    if components is None:
+        components = _find_components(volume, background, False, connectivity, num_threads)
 
     num_components = components.count
     if dtype is None:

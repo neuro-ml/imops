@@ -79,17 +79,51 @@ cdef np.uint32_t NUMBERED = 1 << 31
 cdef Py_ssize_t ROWS_TO_SAMPLE = 1024
 
 
-# A run is a maximal stretch of one foreground value in a row. Runs are numbered in raster order, with gaps.
+# Masks of full connectivity are labeled by bundles of 2 x 2 rows: any two foreground voxels of a bundle with x
+# differing by at most 1 touch, so the union of its rows can be treated as one row. Otherwise a bundle is a row.
+# A run is a maximal stretch of one foreground value in a bundle. Runs are numbered in the order of bundles, with gaps.
 # Bitmaps hold a row in `n_words` words, a bit per voxel.
 cdef struct Runs:
     Py_ssize_t rows
+    Py_ssize_t height
     Py_ssize_t columns
     Py_ssize_t n_words
-    bint one_value  # all the foreground is of the same value
-    np.uint64_t* foreground
-    np.uint64_t* starts
-    np.uint32_t* next_run  # the first run to start in the word or after it
+    int bundle_side
+    Py_ssize_t bundles
+    Py_ssize_t bundles_in_plane
+    bint one_value  # all the foreground is taken to be of the same value
+    bint mixed  # which turned out to be wrong
+    np.uint64_t* foreground  # of rows
+    np.uint64_t* starts  # of runs in bundles
+    np.uint32_t* next_run  # the first run to start in the word of the bundle or after it
     np.uint32_t* parent
+    np.uint64_t* blank  # a row without foreground
+
+
+cdef inline Py_ssize_t bundle_of(const Runs* runs, Py_ssize_t row) noexcept nogil:
+    cdef Py_ssize_t z, y
+
+    if runs.bundle_side == 1:
+        return row
+    z = row // runs.height
+    y = row % runs.height
+
+    return z // runs.bundle_side * runs.bundles_in_plane + y // runs.bundle_side
+
+
+cdef inline Py_ssize_t first_row(const Runs* runs, Py_ssize_t bundle) noexcept nogil:
+    cdef Py_ssize_t z = bundle // runs.bundles_in_plane, y = bundle % runs.bundles_in_plane
+
+    return runs.bundle_side * (z * runs.height + y)
+
+
+cdef inline const np.uint64_t* row_bits(const Runs* runs, Py_ssize_t z, Py_ssize_t y, bint is_used) noexcept nogil:
+    """Foreground of the row, blank if the row is not used or is out of the image."""
+    cdef Py_ssize_t row = z * runs.height + y
+
+    if is_used and 0 <= y < runs.height and 0 <= row < runs.rows:
+        return runs.foreground + row * runs.n_words
+    return runs.blank
 
 
 cdef inline np.uint64_t first_bits(Py_ssize_t count) noexcept nogil:
@@ -205,23 +239,66 @@ cdef inline void unite_at(Runs* runs, Py_ssize_t row, Py_ssize_t other, Py_ssize
         bits &= bits - 1
 
 
-cdef np.uint32_t find_runs(const VALUE* image, VALUE background, Runs* runs, Py_ssize_t row,
-                           np.uint32_t run) noexcept nogil:
-    """Finds the runs of the row and numbers them from `run` on. Returns the number for the next row."""
-    cdef Py_ssize_t offset = row * runs.n_words, word, first
-    cdef np.uint32_t end
+cdef inline np.uint64_t find_foreground(const VALUE* image, VALUE background, VALUE* seen, Runs* runs, Py_ssize_t row,
+                                        Py_ssize_t word) noexcept nogil:
+    """`seen` is a foreground value found before, or the background."""
+    cdef Py_ssize_t first = row * runs.columns + 64 * word, count = runs.rows * runs.columns - first
+    cdef np.uint64_t foreground = first_bits(runs.columns - 64 * word) & foreground_bits(
+        image + first, count, background
+    )
+
+    runs.foreground[row * runs.n_words + word] = foreground
+    if runs.one_value and foreground:
+        if seen[0] == background:
+            seen[0] = image[first + lowest_bit(foreground)]
+        if foreground & foreground_bits(image + first, count, seen[0]):
+            runs.mixed = True
+
+    return foreground
+
+
+cdef inline np.uint32_t add_runs(Runs* runs, Py_ssize_t bundle, Py_ssize_t word, np.uint64_t starts,
+                                 np.uint32_t run) noexcept nogil:
+    """Numbers the runs from `run` on, returns the number for the next one."""
+    cdef np.uint32_t end = run + count_bits(starts)
+
+    runs.starts[bundle * runs.n_words + word] = starts
+    runs.next_run[bundle * runs.n_words + word] = run
+    while run < end:
+        runs.parent[run] = run
+        run += 1
+
+    return end
+
+
+cdef np.uint32_t find_runs_of_row(const VALUE* image, VALUE background, VALUE* seen, Runs* runs, Py_ssize_t row,
+                                  np.uint32_t run) noexcept nogil:
+    cdef Py_ssize_t word
+    cdef np.uint64_t foreground
 
     for word in range(runs.n_words):
-        first = row * runs.columns + 64 * word
-        runs.foreground[offset + word] = first_bits(runs.columns - 64 * word) & foreground_bits(
-            image + first, runs.rows * runs.columns - first, background
-        )
-        runs.starts[offset + word] = runs.foreground[offset + word] & ~matches(image, runs, row, row, word, -1)
-        runs.next_run[offset + word] = run
-        end = run + count_bits(runs.starts[offset + word])
-        while run < end:
-            runs.parent[run] = run
-            run += 1
+        foreground = find_foreground(image, background, seen, runs, row, word)
+        run = add_runs(runs, row, word, foreground & ~matches(image, runs, row, row, word, -1), run)
+
+    return run
+
+
+cdef np.uint32_t find_runs_of_bundle(const VALUE* image, VALUE background, VALUE* seen, Runs* runs, Py_ssize_t bundle,
+                                     np.uint32_t run) noexcept nogil:
+    cdef Py_ssize_t row = first_row(runs, bundle), word
+    cdef bint has_y = row % runs.height + 1 < runs.height, has_z = row + runs.height < runs.rows
+    cdef np.uint64_t foreground, last = 0
+
+    for word in range(runs.n_words):
+        foreground = find_foreground(image, background, seen, runs, row, word)
+        if has_y:
+            foreground |= find_foreground(image, background, seen, runs, row + 1, word)
+        if has_z:
+            foreground |= find_foreground(image, background, seen, runs, row + runs.height, word)
+        if has_y and has_z:
+            foreground |= find_foreground(image, background, seen, runs, row + runs.height + 1, word)
+        run = add_runs(runs, bundle, word, foreground & ~(foreground << 1 | last), run)
+        last = foreground >> 63
 
     return run
 
@@ -295,10 +372,10 @@ cdef void link_row(const VALUE* image, Runs* runs, Py_ssize_t row, const Neighbo
                 linked |= same | left & right
 
 
-cdef void link_to_rows(const VALUE* image, Py_ssize_t height, int connectivity, Runs* runs, Py_ssize_t row,
+cdef void link_to_rows(const VALUE* image, int connectivity, Runs* runs, Py_ssize_t row,
                        Py_ssize_t begin, Py_ssize_t end) noexcept nogil:
     """Links the row to its preceding neighbors within [begin, end)."""
-    cdef Py_ssize_t other, y = row % height
+    cdef Py_ssize_t other, y = row % runs.height
     cdef Neighbor[4] neighbors
     cdef int i, hops, n_neighbors = 0
 
@@ -308,13 +385,67 @@ cdef void link_to_rows(const VALUE* image, Py_ssize_t height, int connectivity, 
 
     for i in range(4):
         hops = (dz[i] != 0) + (dy[i] != 0)
-        other = row + dz[i] * height + dy[i]
-        if hops <= connectivity and 0 <= y + dy[i] < height and begin <= other < end:
+        other = row + dz[i] * runs.height + dy[i]
+        if hops <= connectivity and 0 <= y + dy[i] < runs.height and begin <= other < end:
             neighbors[n_neighbors].row = other
             neighbors[n_neighbors].hops = hops
             n_neighbors += 1
 
     link_row(image, runs, row, neighbors, n_neighbors, connectivity)
+
+
+cdef inline void unite_touching(Runs* runs, Py_ssize_t bundle, Py_ssize_t other, Py_ssize_t word, np.uint64_t ours,
+                                np.uint64_t theirs, np.uint64_t before, np.uint64_t after) noexcept nogil:
+    """`before` and `after` are `theirs` at x - 1 and x + 1."""
+    cdef np.uint64_t same = ours & theirs, borders
+
+    if same:
+        # One union is enough until a run starts. The addition carries from each start to the first match
+        borders = runs.starts[bundle * runs.n_words + word] | runs.starts[other * runs.n_words + word]
+        unite_at(runs, bundle, other, word, same & ((~same & ~(borders >> 1)) + (borders | 1)), 0)
+    # Corners matter only where the straight neighbors do not match
+    ours &= ~theirs
+    unite_at(runs, bundle, other, word, ours & before & ~(same << 1), -1)
+    unite_at(runs, bundle, other, word, ours & after & ~(same >> 1), 1)
+
+
+cdef void link_to_bundles(Runs* runs, Py_ssize_t bundle, Py_ssize_t begin, Py_ssize_t end) noexcept nogil:
+    """Links the bundle to its preceding neighbors within [begin, end)."""
+    cdef Py_ssize_t z = 2 * (bundle // runs.bundles_in_plane), y = 2 * (bundle % runs.bundles_in_plane)
+    cdef Py_ssize_t above = bundle - runs.bundles_in_plane, word, n_words = runs.n_words
+    cdef bint has_left = begin <= bundle - 1 < end, has_top = begin <= above < end
+    cdef const np.uint64_t* row = row_bits(runs, z, y, True)
+    cdef const np.uint64_t* row_y = row_bits(runs, z, y + 1, True)
+    cdef const np.uint64_t* row_z = row_bits(runs, z + 1, y, True)
+    cdef const np.uint64_t* left = row_bits(runs, z, y - 1, has_left)
+    cdef const np.uint64_t* left_z = row_bits(runs, z + 1, y - 1, has_left)
+    cdef const np.uint64_t* top = row_bits(runs, z - 1, y, has_top)
+    cdef const np.uint64_t* top_y = row_bits(runs, z - 1, y + 1, has_top)
+    cdef const np.uint64_t* top_left = row_bits(runs, z - 1, y - 1, begin <= above - 1 < end)
+    cdef const np.uint64_t* top_right = row_bits(runs, z - 1, y + 2, begin <= above + 1 < end)
+
+    for word in range(n_words):
+        if not (row[word] | row_y[word] | row_z[word]):
+            continue
+        unite_touching(runs, bundle, above, word, row[word] | row_y[word], top[word] | top_y[word],
+                       shifted(top, word, n_words, -1) | shifted(top_y, word, n_words, -1),
+                       shifted(top, word, n_words, 1) | shifted(top_y, word, n_words, 1))
+        unite_touching(runs, bundle, bundle - 1, word, row[word] | row_z[word], left[word] | left_z[word],
+                       shifted(left, word, n_words, -1) | shifted(left_z, word, n_words, -1),
+                       shifted(left, word, n_words, 1) | shifted(left_z, word, n_words, 1))
+        # What touches a row between the two is linked through it
+        unite_touching(runs, bundle, above - 1, word, row[word] & ~top[word] & ~left[word], top_left[word],
+                       shifted(top_left, word, n_words, -1), shifted(top_left, word, n_words, 1))
+        unite_touching(runs, bundle, above + 1, word, row_y[word] & ~top_y[word], top_right[word],
+                       shifted(top_right, word, n_words, -1), shifted(top_right, word, n_words, 1))
+
+
+cdef void link(const VALUE* image, int connectivity, Runs* runs, Py_ssize_t bundle, Py_ssize_t begin,
+               Py_ssize_t end) noexcept nogil:
+    if runs.bundle_side == 1:
+        link_to_rows(image, connectivity, runs, bundle, begin, end)
+    else:
+        link_to_bundles(runs, bundle, begin, end)
 
 
 # The part of a run within one word
@@ -324,14 +455,15 @@ cdef struct Piece:
     int stop
 
 
-cdef inline np.uint64_t piece_starts(Runs* runs, Py_ssize_t word) noexcept nogil:
-    return runs.starts[word] | runs.foreground[word] & 1
+cdef inline np.uint64_t piece_starts(np.uint64_t foreground, np.uint64_t starts) noexcept nogil:
+    return foreground & (starts | ~(foreground << 1))
 
 
-cdef inline Piece piece_at(Runs* runs, Py_ssize_t word, int start) noexcept nogil:
+cdef inline Piece piece_at(const Runs* runs, np.uint64_t foreground, Py_ssize_t word, int start) noexcept nogil:
+    """`word` is that of the bundle."""
     cdef Piece piece
     cdef np.uint64_t up_to_start = (<np.uint64_t>2 << start) - 1
-    cdef np.uint64_t stops = (~runs.foreground[word] | runs.starts[word]) & ~up_to_start
+    cdef np.uint64_t stops = (~foreground | runs.starts[word]) & ~up_to_start
 
     piece.run = runs.next_run[word] + count_bits(runs.starts[word] & up_to_start) - 1
     piece.start = start
@@ -377,16 +509,17 @@ cdef void number_runs(np.uint32_t* parent, np.uint32_t begin, np.uint32_t end, n
 
 
 cdef void paint_row(LABEL* out, Runs* runs, Py_ssize_t row) noexcept nogil:
-    cdef Py_ssize_t word, first, x, i
-    cdef np.uint64_t starts
+    cdef Py_ssize_t offset = bundle_of(runs, row) * runs.n_words, word, first, x, i
+    cdef np.uint64_t foreground, starts
     cdef Piece piece
     cdef LABEL component
 
     for word in range(runs.n_words):
         first = 64 * word
-        starts = piece_starts(runs, row * runs.n_words + word)
+        foreground = runs.foreground[row * runs.n_words + word]
+        starts = piece_starts(foreground, runs.starts[offset + word])
         while starts:
-            piece = piece_at(runs, row * runs.n_words + word, lowest_bit(starts))
+            piece = piece_at(runs, foreground, offset + word, lowest_bit(starts))
             starts &= starts - 1
             component = <LABEL>component_of(runs.parent, piece.run)
             # Whole chunks of 8 save the branches on the length, which are mispredicted on short runs
@@ -409,65 +542,90 @@ cdef class Components:
 
 cdef balance_blocks(const VALUE* image, VALUE background, const Runs* runs, Py_ssize_t[::1] bounds,
                     Py_ssize_t num_threads):
-    """Splits the rows into blocks of about equal work, judging by a few of the rows."""
-    cdef Py_ssize_t n_samples = min(ROWS_TO_SAMPLE, runs.rows), n_blocks = len(bounds) - 1, sample
+    """Splits the bundles into blocks of about equal work, judging by a few of them."""
+    cdef Py_ssize_t n_samples = min(ROWS_TO_SAMPLE, runs.bundles), n_blocks = len(bounds) - 1, sample
     cdef Py_ssize_t[::1] work = np.zeros(n_samples + 1, dtype=np.intp)
 
     for sample in prange(n_samples, num_threads=num_threads, nogil=True):
-        work[sample + 1] = estimate_work(image, background, runs, sample * runs.rows // n_samples)
+        work[sample + 1] = estimate_work(image, background, runs,
+                                         first_row(runs, sample * runs.bundles // n_samples))
 
     work_before = np.cumsum(work)
+    work_of_block = work_before[n_samples] / n_blocks
     np.asarray(bounds)[:n_blocks] = np.interp(
-        np.arange(n_blocks) * (work_before[n_samples] / n_blocks), work_before, np.linspace(0, runs.rows, n_samples + 1)
+        np.arange(n_blocks) * work_of_block, work_before, np.linspace(0, runs.bundles, n_samples + 1)
     )
 
 
 def _find_components(const VALUE[:, :, ::1] image, VALUE background, bint one_value, int connectivity,
                      Py_ssize_t num_threads) -> Components:
-    """Finds the components and numbers them from 1 in raster order."""
+    """Finds the components and numbers them from 1. Returns None if there is more than `one_value` after all."""
     cdef const VALUE* values = &image[0, 0, 0]
     cdef Py_ssize_t height = image.shape[1], columns = image.shape[2], rows = image.shape[0] * height
     cdef Py_ssize_t n_words = (columns + 63) // 64
-    cdef Py_ssize_t max_runs_in_row = (columns + 1) // 2 if one_value else columns
+    cdef int bundle_side = 2 if one_value and connectivity == 3 else 1
+    cdef Py_ssize_t bundles_in_plane = (height + bundle_side - 1) // bundle_side
+    cdef Py_ssize_t bundles = (image.shape[0] + bundle_side - 1) // bundle_side * bundles_in_plane
+    cdef Py_ssize_t max_runs = (columns + 1) // 2 if one_value else columns
 
     # Only the beginning of each block of `parent` is ever touched, so the rest takes no physical memory
     cdef np.uint64_t[::1] foreground = np.empty(rows * n_words, dtype=np.uint64)
-    cdef np.uint64_t[::1] starts = np.empty(rows * n_words, dtype=np.uint64)
-    cdef np.uint32_t[::1] next_run = np.empty(rows * n_words, dtype=np.uint32)
-    cdef np.uint32_t[::1] parent = np.empty(rows * max_runs_in_row, dtype=np.uint32)
+    cdef np.uint64_t[::1] starts = np.empty(bundles * n_words, dtype=np.uint64)
+    cdef np.uint32_t[::1] next_run = np.empty(bundles * n_words, dtype=np.uint32)
+    cdef np.uint32_t[::1] parent = np.empty(bundles * max_runs, dtype=np.uint32)
+    cdef np.uint64_t[::1] blank = np.zeros(n_words, dtype=np.uint64)
 
     cdef Components components = Components()
-    components.buffers = foreground, starts, next_run, parent
+    components.buffers = foreground, starts, next_run, parent, blank
     cdef Runs* runs = &components.runs
     runs.rows = rows if columns else 0
+    runs.height = height
     runs.columns = columns
+    runs.bundle_side = bundle_side
+    runs.bundles = bundles if columns else 0
+    runs.bundles_in_plane = bundles_in_plane
     runs.n_words = n_words
     runs.one_value = one_value
+    runs.mixed = False
     runs.foreground = &foreground[0]
     runs.starts = &starts[0]
     runs.next_run = &next_run[0]
     runs.parent = &parent[0]
+    runs.blank = &blank[0]
 
     cdef Py_ssize_t n_blocks = num_threads
     cdef Py_ssize_t[::1] bounds = np.zeros(n_blocks + 1, dtype=np.intp)
-    bounds[n_blocks] = rows
+    bounds[n_blocks] = runs.bundles
     if n_blocks > 1:
         balance_blocks(values, background, runs, bounds, num_threads)
 
+    cdef VALUE[::1] seen = np.full(n_blocks, background, dtype=np.asarray(image).dtype)
     cdef np.uint32_t[::1] run_end = np.empty(n_blocks, dtype=np.uint32)
     cdef Py_ssize_t[::1] n_roots = np.zeros(n_blocks + 1, dtype=np.intp)
-    cdef Py_ssize_t row, block, next_block, step
-    cdef np.uint32_t run, row_end
+    cdef Py_ssize_t bundle, block, next_block, step
+    cdef np.uint32_t run, bundle_end
 
-    # One pass: the neighbors of a row are still in the cache when it is linked to them
+    # One pass: the neighbors of a bundle are still in the cache when it is linked to them
     for block in prange(n_blocks, num_threads=num_threads, nogil=True, schedule='static', chunksize=1):
-        run = <np.uint32_t>(bounds[block] * max_runs_in_row)
-        for row in range(bounds[block], bounds[block + 1]):
-            row_end = find_runs(values, background, runs, row, run)
-            if run < row_end:
-                link_to_rows(values, height, connectivity, runs, row, bounds[block], row)
-            run = row_end
+        run = <np.uint32_t>(bounds[block] * max_runs)
+        for bundle in range(bounds[block], bounds[block + 1]):
+            if bundle_side == 1:
+                bundle_end = find_runs_of_row(values, background, &seen[block], runs, bundle, run)
+            else:
+                bundle_end = find_runs_of_bundle(values, background, &seen[block], runs, bundle, run)
+            if run < bundle_end:
+                link(values, connectivity, runs, bundle, bounds[block], bundle)
+            run = bundle_end
+            if runs.mixed:
+                break
         run_end[block] = run
+
+    for block in range(n_blocks):
+        for next_block in range(block):
+            if seen[block] != background and seen[next_block] != background and seen[block] != seen[next_block]:
+                runs.mixed = True
+    if one_value and runs.mixed:
+        return None
 
     # Merge the blocks pairwise as a tree: the pairs of one level share no runs, so they merge in parallel
     step = 1
@@ -475,17 +633,17 @@ def _find_components(const VALUE[:, :, ::1] image, VALUE background, bint one_va
         for block in prange(0, n_blocks - step, 2 * step, num_threads=num_threads, nogil=True,
                             schedule='static', chunksize=1):
             next_block = block + step
-            for row in range(bounds[next_block],
-                             min(bounds[next_block] + height + 1, bounds[min(next_block + step, n_blocks)])):
-                link_to_rows(values, height, connectivity, runs, row, bounds[block], bounds[next_block])
+            for bundle in range(bounds[next_block], min(bounds[next_block] + bundles_in_plane + 1,
+                                                        bounds[min(next_block + step, n_blocks)])):
+                link(values, connectivity, runs, bundle, bounds[block], bounds[next_block])
         step *= 2
 
     for block in prange(n_blocks, num_threads=num_threads, nogil=True, schedule='static', chunksize=1):
-        n_roots[block + 1] = count_roots(runs.parent, <np.uint32_t>(bounds[block] * max_runs_in_row), run_end[block])
+        n_roots[block + 1] = count_roots(runs.parent, <np.uint32_t>(bounds[block] * max_runs), run_end[block])
     for block in range(n_blocks):
         n_roots[block + 1] += n_roots[block]
     for block in prange(n_blocks, num_threads=num_threads, nogil=True, schedule='static', chunksize=1):
-        number_runs(runs.parent, <np.uint32_t>(bounds[block] * max_runs_in_row), run_end[block],
+        number_runs(runs.parent, <np.uint32_t>(bounds[block] * max_runs), run_end[block],
                     <np.uint32_t>n_roots[block])
 
     components.count = n_roots[n_blocks]
@@ -503,15 +661,18 @@ def _paint_components(LABEL[:, ::1] labeled, Components components, Py_ssize_t n
 def _component_sizes(Components components) -> np.ndarray:
     cdef np.uint64_t[::1] sizes = np.zeros(components.count, dtype=np.uint64)
     cdef Runs* runs = &components.runs
-    cdef Py_ssize_t word
-    cdef np.uint64_t starts
+    cdef Py_ssize_t row, offset, word
+    cdef np.uint64_t foreground, starts
     cdef Piece piece
 
-    for word in range(runs.rows * runs.n_words):
-        starts = piece_starts(runs, word)
-        while starts:
-            piece = piece_at(runs, word, lowest_bit(starts))
-            starts &= starts - 1
-            sizes[component_of(runs.parent, piece.run) - 1] += piece.stop - piece.start
+    for row in range(runs.rows):
+        offset = bundle_of(runs, row) * runs.n_words
+        for word in range(runs.n_words):
+            foreground = runs.foreground[row * runs.n_words + word]
+            starts = piece_starts(foreground, runs.starts[offset + word])
+            while starts:
+                piece = piece_at(runs, foreground, offset + word, lowest_bit(starts))
+                starts &= starts - 1
+                sizes[component_of(runs.parent, piece.run) - 1] += piece.stop - piece.start
 
     return np.asarray(sizes)

@@ -234,7 +234,7 @@ def masks_and_classes(shape):
 
 
 @pytest.mark.parametrize('label_num_threads', [1, 2, 3, 8])
-def test_raster_order(monkeypatch, label_num_threads):
+def test_seams(monkeypatch, label_num_threads):
     """Rows of up to 200 voxels cross the 64-bit words, small planes put the seams between blocks everywhere."""
     monkeypatch.setattr('imops.measure.MIN_VOXELS_PER_THREAD', 1)
     for _ in range(40 * n_samples):
@@ -246,9 +246,29 @@ def test_raster_order(monkeypatch, label_num_threads):
                     inp, connectivity=connectivity, return_num=True, return_sizes=True, num_threads=label_num_threads
                 )
 
-                assert_eq(labeled, numbered_by_first_appearance(expected), err_msg=f'{connectivity, inp}')
+                assert_eq(
+                    numbered_by_first_appearance(labeled),
+                    numbered_by_first_appearance(expected),
+                    err_msg=f'{connectivity, inp}',
+                )
+                assert_eq(labeled, label(inp, connectivity=connectivity, num_threads=1))
                 assert num_components == num_expected
                 assert_eq(sizes, np.bincount(labeled.ravel())[1:])
+
+
+@pytest.mark.parametrize('dtype', [bool, 'u1', 'i2', 'i4', 'i8', 'f2', 'f4', 'f8'])
+@pytest.mark.parametrize('background', [0, 1])
+@pytest.mark.parametrize('position', [0, 4000, -1])
+def test_almost_mask(dtype, background, position):
+    """The kernel takes any image for a mask until it meets a second foreground value."""
+    image = np.random.randint(0, 2, size=(7, 9, 70)).astype(dtype)
+    if dtype is not bool:
+        image.flat[position] = 5
+
+    for connectivity in (1, 2, 3):
+        expected = sk_label(image.astype(int), background=background, connectivity=connectivity)
+        labeled = label(image, background=background, connectivity=connectivity)
+        assert_eq(numbered_by_first_appearance(labeled), numbered_by_first_appearance(expected))
 
 
 def test_memory_layouts():
