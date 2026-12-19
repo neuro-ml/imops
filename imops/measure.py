@@ -42,7 +42,7 @@ def _fast_label(
         image = image.view(unsigned)
 
     # The missing axes have one voxel each, so they add no neighbors
-    if connectivity == image.ndim:
+    if connectivity == image.ndim > 1:
         connectivity = 3
     num_threads = min(num_threads, max(1, image.size // MIN_VOXELS_PER_THREAD))
 
