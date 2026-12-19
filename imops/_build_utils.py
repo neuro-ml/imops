@@ -85,6 +85,7 @@ def get_ext_modules():
         'argmax',
         'convex_hull',
         'backprojection',
+        'label',
         'measure',
         'morphology',
         'numeric',

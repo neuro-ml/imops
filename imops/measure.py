@@ -3,28 +3,70 @@ from typing import List, NamedTuple, Optional, Sequence, Tuple, Union
 from warnings import warn
 
 import numpy as np
-from cc3d import connected_components
-from fastremap import remap, unique
 from scipy.ndimage import center_of_mass as scipy_center_of_mass
 from skimage.measure import label as skimage_label
 
-from .backend import BackendLike, resolve_backend
+from .backend import BackendLike, Cython, resolve_backend
+from .env import LABEL_MAX_NUM_THREADS
+from .src._label import _component_sizes, _find_components, _paint_components
 from .src._measure import _center_of_mass, _labeled_center_of_mass
-from .utils import normalize_num_threads
+from .utils import get_c_contiguous_permutaion, inverse_permutation, normalize_num_threads
 
 
-# (ndim, skimage_connectivity) -> cc3d_connectivity
-_SKIMAGE2CC3D = {
-    (1, 1): 4,
-    (2, 1): 4,
-    (2, 2): 8,
-    (3, 1): 6,
-    (3, 2): 18,
-    (3, 3): 26,
-}
+# Labeling fewer voxels takes less time than it takes to wake a thread up
+MIN_VOXELS_PER_THREAD = 2**16
 
 
-# TODO: Make it work and test on immutable arrays as soon as `cc3d` package is fixed
+def _fast_label(
+    image: np.ndarray,
+    background: int,
+    connectivity: int,
+    dtype: Optional[type],
+    return_sizes: bool,
+    num_threads: int,
+) -> Tuple[np.ndarray, int, np.ndarray]:
+    """Returns the labeled image, the number of components and, if needed, their sizes. Needs ndim <= 3."""
+    one_value = image.dtype == bool and background in (0, 1)
+    if image.dtype == bool:
+        image = image.view(np.uint8)
+    if image.dtype == np.float16:
+        image = image.astype(np.float32)
+    if image.dtype.kind in 'iu':
+        if not np.iinfo(image.dtype).min <= background <= np.iinfo(image.dtype).max:
+            image = image.astype(np.int64, casting='safe')
+        # Labeling only tests equality, so unsigned kernels serve the signed types too
+        unsigned = f'uint{8 * image.itemsize}'
+        background = np.array(background, dtype=image.dtype).view(unsigned)[()]
+        image = image.view(unsigned)
+
+    num_threads = min(num_threads, max(1, image.size // MIN_VOXELS_PER_THREAD))
+
+    permutation = get_c_contiguous_permutaion(image)
+    if permutation is None:
+        permutation = np.arange(image.ndim)
+    image = np.ascontiguousarray(np.transpose(image, permutation))
+
+    first_run, *runs, num_components = _find_components(
+        image[(None,) * (3 - image.ndim)], background, one_value, connectivity, num_threads
+    )
+
+    if dtype is None:
+        dtype = np.uint16 if num_components <= np.iinfo(np.uint16).max else np.uint32
+    elif dtype not in (np.uint16, np.uint32, np.uint64):
+        raise ValueError(f'`dtype` must be one of np.uint16, np.uint32, np.uint64, got {dtype}.')
+    elif num_components > np.iinfo(dtype).max:
+        raise ValueError(f'`dtype` {dtype} is too small for {num_components} components.')
+
+    labeled = np.zeros(image.shape, dtype=dtype)
+    _paint_components(labeled.reshape(len(first_run) - 1, image.shape[-1]), first_run, *runs, num_threads)
+
+    return (
+        np.transpose(labeled, inverse_permutation(permutation)),
+        num_components,
+        _component_sizes(*runs, num_components) if return_sizes else None,
+    )
+
+
 def label(
     label_image: np.ndarray,
     background: Optional[int] = None,
@@ -33,10 +75,11 @@ def label(
     return_labels: bool = False,
     return_sizes: bool = False,
     dtype: Optional[type] = None,
+    num_threads: int = -1,
 ) -> Union[np.ndarray, NamedTuple]:
     """
     Fast version of `skimage.measure.label` which optionally returns number of connected components, labels and sizes.
-    Splits into the same connected components, but may number them in another order.
+    Splits into the same connected components, but may number them in another order. Works faster for ndim <= 3
     If 2 or more outputs are requested `NamedTuple` is returned.
 
     Parameters
@@ -56,10 +99,11 @@ def label(
     return_sizes: bool
         whether to return sizes of connected components (excluding background)
     dtype:
-        if specified, must be one of np.uint16, np.uint32 or np.uint64. If not specified, it will be automatically
-        determined. Most of the time, you should leave this off so that the smallest safe dtype will be used. However,
-        in some applications you can save an up-conversion in the next operation by outputting the appropriately sized
-        type instead. Has no effect for python3.6
+        if specified, must be one of np.uint16, np.uint32 or np.uint64. By default, the smallest of them which holds
+        the number of connected components
+    num_threads: int
+        the number of threads to use for computation. Default = the cpu count. If negative value passed
+        cpu count + num_threads + 1 threads will be used
 
     Returns
     -------
@@ -95,41 +139,21 @@ def label(
         )
         if dtype is not None:
             labeled_image = labeled_image.astype(dtype, copy=False)
+        sizes = np.bincount(labeled_image.ravel().astype(np.int64, copy=False))[1:] if return_sizes else None
     else:
-        if ndim == 1:
-            label_image = label_image[None]
-
-        if background:
-            label_image = remap(
-                label_image,
-                {background: 0, 0: background},
-                preserve_missing_labels=True,
-                in_place=False,
-            )
-
-        # `cc3d` since 3.27 gives a spurious label to the background of 2D bool images under 8-connectivity
-        if label_image.dtype == bool:
-            label_image = label_image.view(np.uint8)
-
-        labeled_image, num_components = connected_components(
-            label_image,
-            connectivity=_SKIMAGE2CC3D[(ndim, connectivity)],
-            return_N=True,
-            out_dtype=dtype,
+        num_threads = min(normalize_num_threads(num_threads, Cython(), warn_stacklevel=3), LABEL_MAX_NUM_THREADS)
+        labeled_image, num_components, sizes = _fast_label(
+            label_image, background or 0, connectivity, dtype, return_sizes, num_threads
         )
-
-        if ndim == 1:
-            labeled_image = labeled_image[0]
 
     res = [('labeled_image', labeled_image)]
 
     if return_num:
         res.append(('num_components', num_components))
     if return_labels:
-        res.append(('labels', np.array(range(1, num_components + 1))))
+        res.append(('labels', np.arange(1, num_components + 1)))
     if return_sizes:
-        _, sizes = unique(labeled_image, return_counts=True)
-        res.append(('sizes', sizes[1:] if 0 in labeled_image else sizes))
+        res.append(('sizes', sizes))
 
     if len(res) == 1:
         return labeled_image
@@ -204,7 +228,7 @@ def center_of_mass(
         if labels.dtype != index.dtype:
             raise ValueError(f'`labels` and `index` must have same dtype, got {labels.dtype} and {index.dtype}.')
 
-        if len(index) != len(unique(index.astype(int, copy=False))):
+        if len(index) != len(np.unique(index)):
             raise ValueError('`index` should consist of unique values.')
 
         if num_threads > 1:

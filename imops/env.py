@@ -11,4 +11,5 @@ def _max_num_threads(name: str) -> int:
 
 
 ARGMAX_MAX_NUM_THREADS = _max_num_threads('IMOPS_ARGMAX_MAX_NUM_THREADS')
+LABEL_MAX_NUM_THREADS = _max_num_threads('IMOPS_LABEL_MAX_NUM_THREADS')
 ROTATE_MAX_NUM_THREADS = _max_num_threads('IMOPS_ROTATE_MAX_NUM_THREADS')
