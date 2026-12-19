@@ -1,3 +1,4 @@
+import math
 from collections import namedtuple
 from typing import List, NamedTuple, Optional, Sequence, Tuple, Union
 from warnings import warn
@@ -15,6 +16,8 @@ from .utils import get_c_contiguous_permutaion, inverse_permutation, normalize_n
 
 # Labeling fewer voxels takes less time than it takes to wake a thread up
 MIN_VOXELS_PER_THREAD = 2**16
+# The numbers of runs have 31 bits
+MAX_VOXELS = 2**31
 
 
 def _fast_label(
@@ -46,10 +49,9 @@ def _fast_label(
         permutation = np.arange(image.ndim)
     image = np.ascontiguousarray(np.transpose(image, permutation))
 
-    first_run, *runs, num_components = _find_components(
-        image[(None,) * (3 - image.ndim)], background, one_value, connectivity, num_threads
-    )
+    components = _find_components(image[(None,) * (3 - image.ndim)], background, one_value, connectivity, num_threads)
 
+    num_components = components.count
     if dtype is None:
         dtype = np.uint16 if num_components <= np.iinfo(np.uint16).max else np.uint32
     elif dtype not in (np.uint16, np.uint32, np.uint64):
@@ -58,12 +60,12 @@ def _fast_label(
         raise ValueError(f'`dtype` {dtype} is too small for {num_components} components.')
 
     labeled = np.zeros(image.shape, dtype=dtype)
-    _paint_components(labeled.reshape(len(first_run) - 1, image.shape[-1]), first_run, *runs, num_threads)
+    _paint_components(labeled.reshape(math.prod(image.shape[:-1]), image.shape[-1]), components, num_threads)
 
     return (
         np.transpose(labeled, inverse_permutation(permutation)),
         num_components,
-        _component_sizes(*runs, num_components) if return_sizes else None,
+        _component_sizes(components) if return_sizes else None,
     )
 
 
@@ -132,8 +134,11 @@ def label(
     if not 1 <= connectivity <= ndim:
         raise ValueError(f'Connectivity for {ndim}D image should be in [1, ..., {ndim}]. Got {connectivity}.')
 
-    if ndim > 3:
-        warn("Fast label is only supported for ndim<=3, Falling back to scikit-image's implementation.", stacklevel=2)
+    if ndim > 3 or label_image.size > MAX_VOXELS:
+        warn(
+            "Fast label is only supported for ndim<=3 and size<=2**31. Falling back to scikit-image's implementation.",
+            stacklevel=2,
+        )
         labeled_image, num_components = skimage_label(
             label_image, background=background, return_num=True, connectivity=connectivity
         )
