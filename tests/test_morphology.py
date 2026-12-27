@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import numpy as np
 import pytest
 from scipy.ndimage import distance_transform_edt as scipy_distance_transform_edt
+from scipy.spatial import cKDTree
 from skimage.morphology import (
     binary_closing as sk_binary_closing,
     binary_dilation as sk_binary_dilation,
@@ -263,3 +264,79 @@ def test_stress_edt(backend, num_threads, return_distances, return_indices, samp
             np.testing.assert_equal(out[1], ref_out[1])
         else:
             np.testing.assert_allclose(out, ref_out, rtol=1e-6)
+
+
+@pytest.mark.parametrize('dtype', [bool, 'u1', 'i8', 'f4'])
+@pytest.mark.parametrize('ndim', [1, 2, 3])
+def test_edt_matches_scipy(monkeypatch, ndim, dtype):
+    """Sizes around 32 and 64 cross the tiles and the words of the kernel."""
+    monkeypatch.setattr('imops.morphology.MIN_VOXELS_PER_THREAD', 1)
+    for _ in range(10 * n_samples):
+        shape = np.random.choice([1, 2, 7, 9, 31, 32, 33, 64, 65, 130], size=ndim)
+        image = (np.random.rand(*shape) < np.random.choice([0.02, 0.5, 0.98, 0.999])).astype(dtype)
+        image.flat[np.random.randint(image.size)] = 0
+        if dtype == 'f4':
+            image[image > 0] = np.random.choice([np.nan, -1, 0.1])
+        sampling = [None, np.random.uniform(0.3, 5, size=ndim), (5, 0.3, 0.3)[-ndim:]][np.random.randint(3)]
+
+        for inp in (image, np.asfortranarray(image), np.moveaxis(image, 0, -1), image[::-1]):
+            make_immutable(inp)
+            out = distance_transform_edt(inp, sampling, num_threads=1)
+
+            assert out.dtype == np.float32
+            np.testing.assert_allclose(out, scipy_distance_transform_edt(inp, sampling), rtol=1e-6)
+            for edt_num_threads in (2, 3, 8):
+                assert_eq(out, distance_transform_edt(inp, sampling, num_threads=edt_num_threads))
+
+
+def test_edt_long_axis():
+    """With 27 thousand rows float32 cannot tell the two closest background voxels apart, and may prefer either."""
+    for shape, spacing in (((31131, 12, 2), 54.1), ((34275, 12, 2), 56.8), ((25736, 19, 2), 38.05)):
+        image = np.ones(shape, dtype=bool)
+        image[0, -2] = image[1, -1] = False
+        for sampling in ((1, spacing, 1), (1, spacing, 0)):
+            np.testing.assert_allclose(
+                distance_transform_edt(image, sampling), scipy_distance_transform_edt(image, sampling), rtol=1e-6
+            )
+
+
+@pytest.mark.parametrize(
+    'shape', [(5,), (3, 70), (70, 3), (4, 33, 65), (40, 1, 65), (0,), (4, 0), (0, 4, 5), (4, 5, 0)]
+)
+def test_edt_without_background(shape):
+    assert_eq(distance_transform_edt(np.ones(shape)), np.full(shape, np.inf))
+    assert_eq(distance_transform_edt(np.zeros(shape)), np.zeros(shape))
+
+
+def test_edt_keeps_fortran_order():
+    image = np.asfortranarray(np.random.randint(0, 2, size=(12, 14, 16)))
+    assert distance_transform_edt(image).flags.f_contiguous
+    assert distance_transform_edt(np.ascontiguousarray(image)).flags.c_contiguous
+
+
+def test_edt_sampling():
+    """`scipy` is wrong for some of the zero and negative spacings."""
+    image = np.random.rand(20, 30, 40) < 0.99
+    for sampling in (0, 2, -2, (0, 1, 2), (1, 0, 2), (1, 2, 0), (-1, 2, 0.5)):
+        background = cKDTree(np.argwhere(~image) * sampling)
+        expected, _ = background.query(np.argwhere(np.ones_like(image)) * sampling)
+        np.testing.assert_allclose(distance_transform_edt(image, sampling).ravel(), expected, rtol=1e-6)
+
+    for sampling in (np.nan, (1, np.inf, 1)):
+        with pytest.raises(ValueError):
+            distance_transform_edt(image, sampling)
+    with pytest.raises(RuntimeError):
+        distance_transform_edt(image, (1, 2))
+
+
+def test_edt_unusual_images():
+    expected = np.float32([0, 1, 2, 3, 2, 1, 0])
+    # A bool array over foreign memory may hold any bytes
+    assert_eq(distance_transform_edt(np.frombuffer(bytes([0, 1, 2, 254, 1, 1, 0]), dtype=bool)), expected)
+    assert_eq(distance_transform_edt(np.ma.masked_array([0, 1, 1, 1, 1, 1, 0], mask=False)), expected)
+
+
+def test_edt_4d_falls_back_to_scipy():
+    image = np.pad(np.ones((2, 3, 4, 5)), 1)
+    with pytest.warns(UserWarning, match='ndim<=3'):
+        assert_eq(distance_transform_edt(image), scipy_distance_transform_edt(image))

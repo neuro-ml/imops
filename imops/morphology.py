@@ -2,7 +2,6 @@ from typing import Callable, Optional, Tuple, Union
 from warnings import warn
 
 import numpy as np
-from edt import edt
 from scipy.ndimage import distance_transform_edt as scipy_distance_transform_edt, generate_binary_structure
 from scipy.spatial import ConvexHull
 from skimage.morphology import (
@@ -19,8 +18,20 @@ from .compat import QhullError, euclidean_feature_transform, normalize_sequence
 from .crop import crop_to_box
 from .pad import restore_crop
 from .src._convex_hull import _grid_points_in_poly, _left_right_bounds, _offset_unique
+from .src._edt import _distance_transform_edt
 from .src._morphology import _binary_dilation as cython_binary_dilation, _binary_erosion as cython_binary_erosion
-from .utils import morphology_composition_args, normalize_num_threads
+from .utils import (
+    get_c_contiguous_permutaion,
+    inverse_permutation,
+    morphology_composition_args,
+    normalize_num_threads,
+)
+
+
+# A smaller transform takes less time than it takes to wake a thread up
+MIN_VOXELS_PER_THREAD = 2**16
+# Threads split the first axis, so a shorter one gives way to the second
+MIN_PLANES = 32
 
 
 def morphology_op_wrapper(
@@ -361,6 +372,31 @@ def binary_opening(
     return _binary_opening(image, footprint, output, boxed, num_threads, backend)
 
 
+def _fast_distance_transform_edt(image: np.ndarray, sampling: Optional[np.ndarray], num_threads: int) -> np.ndarray:
+    """Needs a bool image of 1 to 3 dimensions. The output has the memory layout of the image."""
+    permutation = get_c_contiguous_permutaion(image)
+    if permutation is None:
+        permutation = np.arange(image.ndim)
+    # The kernel is the fastest along the last axis, so axes of one voxel go first
+    permutation = permutation[np.argsort(np.array(image.shape)[permutation] > 1, kind='stable')]
+    image = np.ascontiguousarray(np.transpose(image, permutation))
+    sampling = np.ones(image.ndim) if sampling is None else sampling[permutation]
+    distances = np.zeros(image.shape, dtype=np.float32)
+
+    if image.size:
+        missing = 3 - image.ndim
+        spacing = np.concatenate([np.ones(missing), sampling])
+        volume = image.view(np.uint8).reshape((1,) * missing + image.shape)
+        output = distances.reshape(volume.shape)
+        if len(volume) < min(MIN_PLANES, volume.shape[1]):
+            volume, output, spacing = volume.swapaxes(0, 1), output.swapaxes(0, 1), spacing[[1, 0, 2]]
+
+        num_threads = max(1, min(num_threads, image.size // MIN_VOXELS_PER_THREAD))
+        _distance_transform_edt(volume, output, spacing, num_threads)
+
+    return np.transpose(distances, inverse_permutation(permutation))
+
+
 def distance_transform_edt(
     image: np.ndarray,
     sampling: Optional[Tuple[float]] = None,
@@ -480,26 +516,18 @@ def distance_transform_edt(
 
     if (not return_distances) and (not return_indices):
         raise RuntimeError('At least one of `return_distances`/`return_indices` must be True')
-    if image.dtype != bool:
-        image = np.atleast_1d(np.where(image, 1, 0))
+    image = np.atleast_1d(np.asarray(image)).astype(bool, copy=False)
     if sampling is not None:
-        sampling = normalize_sequence(sampling, image.ndim)
-        sampling = np.asarray(sampling, dtype=np.float64)
-        if not sampling.flags.contiguous:
-            sampling = sampling.copy()
+        sampling = np.abs(np.array(normalize_sequence(sampling, image.ndim), dtype=np.float64))
+        if not np.isfinite(sampling).all():
+            raise ValueError(f'`sampling` must be finite, got {sampling}.')
 
     if return_indices:
         ft = np.zeros((image.ndim,) + image.shape, dtype=np.int32)
         euclidean_feature_transform(image, sampling, ft)
 
     if return_distances:
-        # `edt` takes a scalar anisotropy for a 1D image and a sequence for the rest
-        if sampling is None:
-            anisotropy = None
-        else:
-            anisotropy = sampling[0] if image.ndim == 1 else sampling.astype(np.float32)
-
-        dt = edt(image, anisotropy=anisotropy, parallel=num_threads)
+        dt = _fast_distance_transform_edt(image, sampling, num_threads)
 
     result = []
     if return_distances:
