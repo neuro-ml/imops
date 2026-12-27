@@ -73,7 +73,8 @@ def cpu_levels(on_windows):
 def get_ext_modules():
     name = 'imops'
     on_windows = platform.system() == 'Windows'
-    args = ['/openmp' if on_windows else '-fopenmp', '-O3']
+    # Without `-fno-math-errno` gcc takes square roots one at a time to set `errno` for negative numbers
+    args = ['/openmp', '-O3'] if on_windows else ['-fopenmp', '-O3', '-fno-math-errno']
     cpp_args = [
         '/std:c++20' if on_windows else '-std=c++17',
         '/O3' if on_windows else '-O3',
@@ -85,6 +86,7 @@ def get_ext_modules():
         'argmax',
         'convex_hull',
         'backprojection',
+        'edt',
         'measure',
         'morphology',
         'numeric',
