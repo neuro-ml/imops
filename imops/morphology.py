@@ -523,6 +523,8 @@ def distance_transform_edt(
             raise ValueError(f'`sampling` must be finite, got {sampling}.')
 
     if return_indices:
+        # Still scipy on one thread, over 100 times slower than the distances: our kernel does not keep the closest voxels.
+        # If it did, it could pick another of the equally close ones than scipy does
         ft = np.zeros((image.ndim,) + image.shape, dtype=np.int32)
         euclidean_feature_transform(image, sampling, ft)
 
