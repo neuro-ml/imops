@@ -79,7 +79,8 @@ def backprojection3d(const FLOAT[:, :, ::1] projections, const FLOAT[:] theta, c
     cdef Py_ssize_t n_angles = theta.shape[0], n_slices = projections.shape[2], size = inside_circle.shape[0]
     cdef FLOAT[:, :, ::1] image = np.empty_like(projections, shape=(n_slices, size, size), order='C')
     cdef FLOAT[:, ::1] sums = np.empty_like(projections, shape=(num_threads, TILE * TILE * n_slices), order='C')
-    # Angles go in pairs, so `sums` is read and written once per two. An odd one out pairs with zeros.
+    # Angles go in pairs, so `sums` is read and written once per two. One at a time is up to 1.35x slower;
+    # four at a time is no faster and up to 1.25x slower. An odd one out pairs with zeros.
     cdef FLOAT[:, ::1] zeros = np.zeros_like(projections, shape=(projections.shape[1], n_slices), order='C')
     cdef FLOAT[:] sines = np.pad(np.sin(theta), (0, 1)), cosines = np.pad(np.cos(theta), (0, 1))
     cdef FLOAT angle_weight = np.pi / (2 * n_angles)
