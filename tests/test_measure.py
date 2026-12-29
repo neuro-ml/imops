@@ -2,7 +2,6 @@ from dataclasses import dataclass
 
 import numpy as np
 import pytest
-from fastremap import unique
 from numpy.testing import assert_allclose as allclose
 from scipy.ndimage import center_of_mass as scipy_center_of_mass
 from skimage.measure import label as sk_label
@@ -193,13 +192,13 @@ def test_bool_2d_background():
 
 
 def numbered_by_first_appearance(labeled: np.ndarray) -> np.ndarray:
-    """Renumbers in raster order: `cc3d` and `skimage` agree on the partition, not on the numbers."""
-    flat = labeled.ravel()
-    _, first_appearance = np.unique(flat, return_index=True)
-    in_raster_order = flat[np.sort(first_appearance)]
+    """`skimage` does not always number the components in raster order."""
+    foreground = labeled[labeled > 0]
+    _, first_appearance = np.unique(foreground, return_index=True)
+    in_raster_order = foreground[np.sort(first_appearance)]
 
-    renumber = np.zeros(in_raster_order.max() + 1, dtype=int)
-    renumber[in_raster_order] = np.arange(len(in_raster_order))
+    renumber = np.zeros(labeled.max() + 1, dtype=int)
+    renumber[in_raster_order] = np.arange(1, len(in_raster_order) + 1)
 
     return renumber[labeled]
 
@@ -226,6 +225,91 @@ def test_stress(connectivity, ndim):
             err_msg=f'{connectivity, ndim, inp.shape}',
         )
         assert sk_num_components == num_components, f'{connectivity, ndim, inp.shape}'
+
+
+def masks_and_classes(shape):
+    yield np.random.binomial(1, np.random.choice([0.1, 0.5, 0.9]), size=shape).astype(bool)
+    yield np.random.randint(0, np.random.randint(2, 6), size=shape)
+    yield np.kron(np.random.randint(0, 4, size=shape), np.ones([3] * len(shape), dtype=int))
+
+
+@pytest.mark.parametrize('label_num_threads', [1, 2, 3, 8])
+def test_seams(monkeypatch, label_num_threads):
+    """Rows of up to 200 voxels cross the 64-bit words, small planes put the seams between blocks everywhere."""
+    monkeypatch.setattr('imops.measure.MIN_VOXELS_PER_THREAD', 1)
+    for _ in range(40 * n_samples):
+        ndim = np.random.randint(1, 4)
+        for inp in masks_and_classes([*np.random.randint(1, 9, size=ndim - 1), np.random.randint(1, 200)]):
+            for connectivity in range(1, ndim + 1):
+                expected, num_expected = sk_label(inp, connectivity=connectivity, return_num=True)
+                labeled, num_components, sizes = label(
+                    inp, connectivity=connectivity, return_num=True, return_sizes=True, num_threads=label_num_threads
+                )
+
+                assert_eq(
+                    numbered_by_first_appearance(labeled),
+                    numbered_by_first_appearance(expected),
+                    err_msg=f'{connectivity, inp}',
+                )
+                assert_eq(labeled, label(inp, connectivity=connectivity, num_threads=1))
+                assert num_components == num_expected
+                assert_eq(sizes, np.bincount(labeled.ravel())[1:])
+
+
+@pytest.mark.parametrize('dtype', [bool, 'u1', 'i2', 'i4', 'i8', 'f2', 'f4', 'f8'])
+@pytest.mark.parametrize('background', [0, 1])
+@pytest.mark.parametrize('position', [0, 4000, -1])
+def test_almost_mask(dtype, background, position):
+    """The kernel takes any image for a mask until it meets a second foreground value."""
+    image = np.random.randint(0, 2, size=(7, 9, 70)).astype(dtype)
+    if dtype is not bool:
+        image.flat[position] = 5
+
+    for connectivity in (1, 2, 3):
+        expected = sk_label(image.astype(int), background=background, connectivity=connectivity)
+        labeled = label(image, background=background, connectivity=connectivity)
+        assert_eq(numbered_by_first_appearance(labeled), numbered_by_first_appearance(expected))
+
+
+def test_memory_layouts():
+    image = np.random.randint(0, 3, size=(12, 14, 16))
+
+    for inp in (np.asfortranarray(image), np.moveaxis(image, 0, 1), image[::2, 1:, ::-1]):
+        make_immutable(inp)
+        for connectivity in (1, 2, 3):
+            assert_eq(
+                numbered_by_first_appearance(label(inp, connectivity=connectivity)),
+                numbered_by_first_appearance(sk_label(inp, connectivity=connectivity)),
+            )
+
+
+@pytest.mark.parametrize('shape', [(0,), (0, 4), (4, 0), (0, 4, 5), (4, 0, 5), (4, 5, 0)])
+def test_empty(shape):
+    labeled, num_components, sizes = label(np.zeros(shape), return_num=True, return_sizes=True)
+
+    assert labeled.shape == shape
+    assert num_components == len(sizes) == 0
+
+
+def test_background_outside_dtype():
+    assert_eq(label(np.array([1, 0, 1], dtype='uint8'), background=-1), [1, 2, 3])
+    assert_eq(label(np.array([1, 0, 1], dtype=bool), background=1), [0, 1, 0])
+    assert_eq(label(np.array([-1, 0, -1], dtype='int8'), background=-1), [0, 1, 0])
+
+
+def test_nan_is_never_connected():
+    assert_eq(label(np.full((2, 3), np.nan)), [[1, 2, 3], [4, 5, 6]])
+
+
+def test_too_small_dtype():
+    inp = np.zeros((1, 2**17 + 2), dtype=bool)
+    inp[:, ::2] = True
+
+    assert label(inp).dtype == np.uint32
+    with pytest.raises(ValueError):
+        label(inp, dtype=np.uint16)
+    with pytest.raises(ValueError):
+        label(inp, dtype=np.int32)
 
 
 @pytest.fixture(
@@ -359,7 +443,7 @@ def test_labeled_center_of_mass(backend, dtype, label_dtype):
         )
         labels = np.random.randint(0, 2 if label_dtype == 'bool' else 16, size=shape, dtype=label_dtype)
         index = (
-            unique(np.random.randint(0, 32, size=16)).astype(label_dtype)
+            np.unique(np.random.randint(0, 32, size=16)).astype(label_dtype)
             if label_dtype != 'bool'
             else np.random.choice(np.array([[False], [True], [False, True], [True, False]], dtype=object))
         )

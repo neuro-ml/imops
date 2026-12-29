@@ -134,6 +134,7 @@ from imops import label
 # same components as `skimage.measure.label`, possibly numbered in another order
 labeled, num_components = label(x, background=1, return_num=True)
 ```
+Works faster only for `ndim<=3`
 
 # Backends
 For all heavy image routines except `label` you can specify which backend to use. Backend can be specified by a string or by an instance of `Backend` class. The latter allows you to customize some backend options:
@@ -169,7 +170,7 @@ Available backends:
 
 Some parts of our code for radon/inverse radon transform as well as the code for linear interpolation are inspired by
 the implementations from [`scikit-image`](https://github.com/scikit-image/scikit-image) and [`scipy`](https://github.com/scipy/scipy).
-Also we used [`fastremap`](https://github.com/seung-lab/fastremap), [`edt`](https://github.com/seung-lab/euclidean-distance-transform-3d) and [`cc3d`](https://github.com/seung-lab/connected-components-3d) out of the box.
+Also we used [`edt`](https://github.com/seung-lab/euclidean-distance-transform-3d) out of the box.
 
 # Building from source
 

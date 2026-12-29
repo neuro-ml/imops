@@ -1,5 +1,5 @@
 import numpy as np
-from skimage.measure import label as sk_label
+from scipy.ndimage import gaussian_filter
 
 
 try:
@@ -12,21 +12,27 @@ from imops.measure import center_of_mass, label
 from .common import NUMS_THREADS_TO_BENCHMARK, discard_arg
 
 
+def smooth_classes(num_classes):
+    noise = gaussian_filter(np.random.randn(256, 256, 256), 4)
+    return np.digitize(noise, np.quantile(noise, np.linspace(0.5, 1, num_classes)[:-1]))
+
+
 class LabelSuite:
-    def setup(self):
-        self.image = np.random.randint(0, 5, size=(256, 256, 256))
+    params = [('mask', 'classes', 'noise'), [1, 3], NUMS_THREADS_TO_BENCHMARK]
+    param_names = ['image', 'connectivity', 'num_threads']
 
-    def time_label(self):
-        label(self.image)
+    def setup(self, image, connectivity, num_threads):
+        self.image = {
+            'mask': lambda: smooth_classes(2) > 0,
+            'classes': lambda: smooth_classes(5).astype('uint8'),
+            'noise': lambda: np.random.randint(0, 5, size=(256, 256, 256)),
+        }[image]()
 
-    def time_sk_label(self):
-        sk_label(self.image)
+    def time_label(self, image, connectivity, num_threads):
+        label(self.image, connectivity=connectivity, num_threads=num_threads)
 
-    def peakmem_label(self):
-        label(self.image)
-
-    def peakmem_sk_label(self):
-        sk_label(self.image)
+    def peakmem_label(self, image, connectivity, num_threads):
+        label(self.image, connectivity=connectivity, num_threads=num_threads)
 
 
 class CenterOfMassSuite:
