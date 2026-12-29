@@ -50,7 +50,7 @@ def test_nonsquare_image(backend):
 def test_inverse_radon(backend, dtype, decimal, n_angles):
     angles = np.linspace(0, 180, n_angles, endpoint=False)
 
-    for slices in [1, 4]:
+    for slices in [1, 4, 17, 32]:
         for size in [40, 47, 64]:
             image = sample_ct(slices, size)
             sinogram = sk_radon(image, angles).astype(dtype)
@@ -64,6 +64,7 @@ def test_inverse_radon(backend, dtype, decimal, n_angles):
             inv = inverse_radon(sinogram, axes=(1, 2), backend=backend)
 
             almost_eq(ref, inv, decimal)
+            almost_eq(inv, inverse_radon(sinogram, axes=(1, 2), theta=angles, backend=backend), decimal)
 
             almost_eq(inv[:2], inverse_radon(sinogram[:2], axes=(1, 2), backend=backend), decimal)
             almost_eq(inv[[0]], inverse_radon(sinogram[[0]], axes=(1, 2), backend=backend), decimal)
@@ -91,6 +92,7 @@ def test_radon(backend, dtype, decimal, n_angles):
 
             sinogram = imops_radon(image, axes=(1, 2))
             almost_eq(ref, sinogram, decimal)
+            almost_eq(sinogram, radon(image, axes=(1, 2), theta=angles, backend=backend))
             almost_eq(sinogram, imops_radon(fill_outside(image, -1000), axes=(1, 2)))
 
             almost_eq(sinogram[:2], imops_radon(image[:2], axes=(1, 2)))
