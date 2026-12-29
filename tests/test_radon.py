@@ -64,7 +64,6 @@ def test_inverse_radon(backend, dtype, decimal, n_angles):
             inv = inverse_radon(sinogram, axes=(1, 2), backend=backend)
 
             almost_eq(ref, inv, decimal)
-            almost_eq(inv, inverse_radon(sinogram, axes=(1, 2), theta=angles, backend=backend), decimal)
 
             almost_eq(inv[:2], inverse_radon(sinogram[:2], axes=(1, 2), backend=backend), decimal)
             almost_eq(inv[[0]], inverse_radon(sinogram[[0]], axes=(1, 2), backend=backend), decimal)
@@ -92,7 +91,6 @@ def test_radon(backend, dtype, decimal, n_angles):
 
             sinogram = imops_radon(image, axes=(1, 2))
             almost_eq(ref, sinogram, decimal)
-            almost_eq(sinogram, radon(image, axes=(1, 2), theta=angles, backend=backend))
             almost_eq(sinogram, imops_radon(fill_outside(image, -1000), axes=(1, 2)))
 
             almost_eq(sinogram[:2], imops_radon(image[:2], axes=(1, 2)))
@@ -101,6 +99,15 @@ def test_radon(backend, dtype, decimal, n_angles):
 
             almost_eq(ref_0, imops_radon(image[[0]], axes=(1, 2)), decimal)
             almost_eq(sinogram, np.stack(list(map(imops_radon, image))), 3)
+
+
+def test_uneven_theta(backend):
+    image = sample_ct(4, 47)
+    theta = np.linspace(0, 13, 45) ** 2
+    sinogram = sk_radon(image, theta)
+
+    almost_eq(sinogram, radon(image, axes=(1, 2), theta=theta, backend=backend))
+    almost_eq(sk_iradon(sinogram, theta), inverse_radon(sinogram, axes=(1, 2), theta=theta, backend=backend))
 
 
 @pytest.mark.parametrize('size', [40, 47, 64])
