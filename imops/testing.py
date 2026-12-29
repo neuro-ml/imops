@@ -6,21 +6,21 @@ from skimage.transform import iradon as iradon_, radon as radon_
 from .compat import VisibleDeprecationWarning
 
 
-def sk_iradon(xs):
+def sk_iradon(xs, theta=None):
     with warnings.catch_warnings():
         warnings.filterwarnings('ignore', module='numpy')
         warnings.simplefilter('ignore', DeprecationWarning)
         warnings.simplefilter('ignore', VisibleDeprecationWarning)
-        return np.stack([iradon_(x) for x in xs])
+        return np.stack([iradon_(x, theta=theta) for x in xs])
 
 
-def sk_radon(xs):
+def sk_radon(xs, theta=None):
     with warnings.catch_warnings():
         warnings.filterwarnings('ignore', module='numpy')
         warnings.simplefilter('ignore', DeprecationWarning)
         warnings.simplefilter('ignore', VisibleDeprecationWarning)
         warnings.filterwarnings('error', '.*image must be zero.*', module='skimage')
-        return np.stack([radon_(x) for x in xs])
+        return np.stack([radon_(x, theta=theta) for x in xs])
 
 
 def sample_ct(n_slices, size, fill=0):

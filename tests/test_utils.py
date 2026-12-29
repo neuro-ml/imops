@@ -101,6 +101,11 @@ def test_many_threads_warning_imops():
             normalize_num_threads(MANY_THREADS, Cython())
 
 
+@pytest.mark.parametrize('num_threads', [0, -MANY_THREADS])
+def test_at_least_one_thread(num_threads):
+    assert normalize_num_threads(num_threads, Cython()) == 1
+
+
 def test_broadcast_to_axis():
     arrays = np.ones((1, 2)), np.ones((3, 4, 5)), np.ones(1), 1
     axis = [0, 0, 0]
