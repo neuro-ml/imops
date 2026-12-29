@@ -78,9 +78,9 @@ def normalize_num_threads(num_threads: int, backend: Backend, warn_stacklevel: i
                     f'({num_available_cpus}). Using {num_available_cpus} threads.',
                     stacklevel=warn_stacklevel,
                 )
-        return min(num_threads, max_num_threads)
+        return max(1, min(num_threads, max_num_threads))
 
-    return max_num_threads + num_threads + 1
+    return max(1, max_num_threads + num_threads + 1)
 
 
 def get_c_contiguous_permutaion(array: np.ndarray) -> Optional[np.ndarray]:
