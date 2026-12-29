@@ -40,9 +40,11 @@ cdef extern from *:
     #include <intrin.h>
     #define lowest_bit(word) ((int)_tzcnt_u64(word))
     #define count_bits(word) ((int)__popcnt64(word))
+    #define atomic_add(target, value) _InterlockedExchangeAdd64((volatile __int64*)(target), value)
     #else
     #define lowest_bit(word) __builtin_ctzll(word)
     #define count_bits(word) __builtin_popcountll(word)
+    #define atomic_add(target, value) __atomic_fetch_add(target, value, __ATOMIC_RELAXED)
     #endif
 
     #if defined(__SSE2__) || defined(_M_X64)
@@ -74,6 +76,7 @@ cdef extern from *:
     """
     int lowest_bit(np.uint64_t word) noexcept nogil
     int count_bits(np.uint64_t word) noexcept nogil
+    void atomic_add(np.uint64_t* target, np.uint64_t value) noexcept nogil
     np.uint64_t pack_bits(const np.uint8_t* flags) noexcept nogil
 
 
@@ -102,6 +105,7 @@ cdef struct Runs:
     np.uint64_t* starts  # of runs in bundles
     np.uint32_t* next_run  # the first run to start in the word of the bundle or after it
     np.uint32_t* parent
+    np.uint32_t* size  # voxels in the run, NULL if they are not needed
     np.uint64_t* blank  # a row without foreground
 
 
@@ -254,6 +258,29 @@ cdef inline np.uint64_t find_foreground(const VALUE* image, VALUE background, VA
     return foreground
 
 
+cdef inline np.uint32_t count_voxels(const np.uint64_t* rows, int bundle_side, np.uint64_t mask) noexcept nogil:
+    if bundle_side == 1:
+        return count_bits(rows[0] & mask)
+    return (count_bits(rows[0] & mask) + count_bits(rows[1] & mask)
+            + count_bits(rows[2] & mask) + count_bits(rows[3] & mask))
+
+
+cdef inline void measure_runs(np.uint32_t* size, const np.uint64_t* rows, int bundle_side, np.uint64_t starts,
+                              np.uint32_t run) noexcept nogil:
+    """Counts the voxels of a word of a bundle. `run` is the first one to start in it."""
+    cdef np.uint64_t start = starts & (0 - starts)
+    cdef np.uint32_t count = count_voxels(rows, bundle_side, start - 1)
+
+    if count:
+        size[run - 1] += count
+    while starts:
+        starts ^= start
+        # The bits from this start up to the next one
+        size[run] = count_voxels(rows, bundle_side, (starts & (0 - starts)) - start)
+        start = starts & (0 - starts)
+        run += 1
+
+
 cdef np.uint32_t find_runs(const VALUE* image, VALUE background, VALUE* seen, Runs* runs, Py_ssize_t bundle,
                            np.uint32_t run) noexcept nogil:
     """Numbers the runs of the bundle from `run` on, returns the number for the next one."""
@@ -261,16 +288,18 @@ cdef np.uint32_t find_runs(const VALUE* image, VALUE background, VALUE* seen, Ru
     cdef bint has_y = runs.bundle_side == 2 and row % runs.height + 1 < runs.height
     cdef bint has_z = runs.bundle_side == 2 and row + runs.height < runs.rows
     cdef np.uint64_t foreground, starts, last = 0
+    cdef np.uint64_t[4] rows = [0, 0, 0, 0]
     cdef np.uint32_t end
 
     for word in range(runs.n_words):
-        foreground = find_foreground(image, background, seen, runs, row, word)
+        rows[0] = find_foreground(image, background, seen, runs, row, word)
         if has_y:
-            foreground |= find_foreground(image, background, seen, runs, row + 1, word)
+            rows[1] = find_foreground(image, background, seen, runs, row + 1, word)
         if has_z:
-            foreground |= find_foreground(image, background, seen, runs, row + runs.height, word)
+            rows[2] = find_foreground(image, background, seen, runs, row + runs.height, word)
         if has_y and has_z:
-            foreground |= find_foreground(image, background, seen, runs, row + runs.height + 1, word)
+            rows[3] = find_foreground(image, background, seen, runs, row + runs.height + 1, word)
+        foreground = rows[0] | rows[1] | rows[2] | rows[3]
 
         if runs.one_value:
             starts = foreground & ~(foreground << 1 | last)
@@ -280,6 +309,8 @@ cdef np.uint32_t find_runs(const VALUE* image, VALUE background, VALUE* seen, Ru
 
         runs.starts[bundle * runs.n_words + word] = starts
         runs.next_run[bundle * runs.n_words + word] = run
+        if foreground and runs.size != NULL:
+            measure_runs(runs.size, rows, runs.bundle_side, starts, run)
         end = run + count_bits(starts)
         while run < end:
             runs.parent[run] = run
@@ -408,6 +439,18 @@ cdef Py_ssize_t count_roots(const np.uint32_t* parent, np.uint32_t begin, np.uin
     return count
 
 
+cdef void gather_sizes(Runs* runs, np.uint32_t begin, np.uint32_t end) noexcept nogil:
+    """Leaves sizes only to the roots of a block and to the few runs which lead out of it."""
+    cdef np.uint32_t run, parent
+
+    # A parent precedes its run, so it gets all it has to pass on before its turn
+    for run in reversed(range(begin, end)):
+        parent = runs.parent[run]
+        if begin <= parent < run:
+            runs.size[parent] += runs.size[run]
+            runs.size[run] = 0
+
+
 cdef void number_runs(np.uint32_t* parent, np.uint32_t begin, np.uint32_t end, np.uint32_t number) noexcept nogil:
     """
     Numbers the runs of a block, of which `number` roots are before it. The runs which lead out of the block
@@ -425,6 +468,24 @@ cdef void number_runs(np.uint32_t* parent, np.uint32_t begin, np.uint32_t end, n
         number += is_root
         value = parent[parent[run]]
         parent[run] = value ^ ((value ^ (number | NUMBERED)) & -<np.uint32_t>is_root)
+
+
+cdef void add_sizes(const Runs* runs, np.uint64_t* sizes, np.uint32_t begin, np.uint32_t end) noexcept nogil:
+    """Adds up the components numbered in a block: no other block has these numbers."""
+    cdef np.uint32_t run
+
+    for run in range(begin, end):
+        if runs.parent[run] & NUMBERED:
+            sizes[(runs.parent[run] ^ NUMBERED) - 1] += runs.size[run]
+
+
+cdef void add_sizes_across(const Runs* runs, np.uint64_t* sizes, np.uint32_t begin, np.uint32_t end) noexcept nogil:
+    """Adds what the block has of the components numbered in the blocks before it."""
+    cdef np.uint32_t run
+
+    for run in range(begin, end):
+        if not runs.parent[run] & NUMBERED and runs.size[run]:
+            atomic_add(&sizes[component_of(runs.parent, run) - 1], runs.size[run])
 
 
 cdef inline int stretch_stop(np.uint64_t foreground, np.uint64_t starts, int start) noexcept nogil:
@@ -462,8 +523,9 @@ cdef void paint_row(LABEL* out, Runs* runs, Py_ssize_t row) noexcept nogil:
 
 cdef class Components:
     cdef Runs runs
-    cdef object buffers  # own the memory of `runs`
+    cdef object buffer  # owns the memory of `runs`
     cdef readonly Py_ssize_t count
+    cdef readonly object sizes
 
 
 cdef Py_ssize_t count_changes(const VALUE* values, Py_ssize_t count) noexcept nogil:
@@ -495,11 +557,12 @@ cdef Py_ssize_t[::1] split_into_blocks(const VALUE* image, const Runs* runs, Py_
     ).astype(np.intp)
 
 
-cdef Components allocate(Py_ssize_t depth, Py_ssize_t height, Py_ssize_t columns, bint one_value, int connectivity):
+cdef Components allocate(Py_ssize_t depth, Py_ssize_t height, Py_ssize_t columns, bint one_value, int connectivity,
+                         bint with_sizes):
     cdef Components components = Components()
     cdef Runs* runs = &components.runs
-    cdef np.uint64_t[::1] foreground, starts, blank
-    cdef np.uint32_t[::1] next_run, parent
+    cdef Py_ssize_t row_words, bundle_words, max_runs
+    cdef np.uint64_t[::1] buffer
 
     runs.rows = depth * height if columns else 0
     runs.height = height
@@ -512,28 +575,33 @@ cdef Components allocate(Py_ssize_t depth, Py_ssize_t height, Py_ssize_t columns
     runs.one_value = one_value
     runs.mixed = False
 
-    foreground = np.empty(runs.rows * runs.n_words, dtype=np.uint64)
-    starts = np.empty(runs.bundles * runs.n_words, dtype=np.uint64)
-    next_run = np.empty(runs.bundles * runs.n_words, dtype=np.uint32)
-    # Only the beginning of each block is ever touched, so the rest takes no physical memory
-    parent = np.empty(runs.bundles * runs.max_runs, dtype=np.uint32)
-    blank = np.zeros(runs.n_words, dtype=np.uint64)
-
-    components.buffers = foreground, starts, next_run, parent, blank
-    runs.foreground = &foreground[0]
-    runs.starts = &starts[0]
-    runs.next_run = &next_run[0]
-    runs.parent = &parent[0]
-    runs.blank = &blank[0]
+    row_words = runs.rows * runs.n_words
+    bundle_words = runs.bundles * runs.n_words
+    max_runs = runs.bundles * runs.max_runs
+    # With several buffers glibc more often returns the memory to the system after each call, which is slow.
+    # Only the beginning of each block of runs is ever touched, so the rest takes no physical memory
+    buffer = np.empty(
+        row_words + bundle_words + runs.n_words + (bundle_words + (1 + with_sizes) * max_runs + 1) // 2, dtype=np.uint64
+    )
+    components.buffer = buffer
+    runs.foreground = &buffer[0]
+    runs.starts = runs.foreground + row_words
+    runs.blank = runs.starts + bundle_words
+    runs.next_run = <np.uint32_t*>(runs.blank + runs.n_words)
+    runs.parent = runs.next_run + bundle_words
+    runs.size = runs.parent + max_runs if with_sizes else NULL
+    memset(runs.blank, 0, runs.n_words * sizeof(np.uint64_t))
 
     return components
 
 
 def _find_components(const VALUE[:, :, ::1] image, VALUE background, bint one_value, int connectivity,
-                     Py_ssize_t num_threads) -> Components:
+                     bint with_sizes, Py_ssize_t num_threads) -> Components:
     """Finds the components and numbers them from 1. Returns None if there is more than `one_value` after all."""
     cdef const VALUE* values = &image[0, 0, 0]
-    cdef Components components = allocate(image.shape[0], image.shape[1], image.shape[2], one_value, connectivity)
+    cdef Components components = allocate(
+        image.shape[0], image.shape[1], image.shape[2], one_value, connectivity, with_sizes
+    )
     cdef Runs* runs = &components.runs
 
     cdef Py_ssize_t n_blocks = num_threads
@@ -543,6 +611,7 @@ def _find_components(const VALUE[:, :, ::1] image, VALUE background, bint one_va
     cdef Py_ssize_t[::1] n_roots = np.zeros(n_blocks + 1, dtype=np.intp)
     cdef Py_ssize_t bundle, block, next_block, step
     cdef np.uint32_t run, bundle_end
+    cdef np.uint64_t[::1] sizes
 
     # One pass: the neighbors of a bundle are still in the cache when it is linked to them
     for block in prange(n_blocks, num_threads=num_threads, nogil=True, schedule='static', chunksize=1):
@@ -576,6 +645,8 @@ def _find_components(const VALUE[:, :, ::1] image, VALUE background, bint one_va
         step *= 2
 
     for block in prange(n_blocks, num_threads=num_threads, nogil=True, schedule='static', chunksize=1):
+        if with_sizes and n_blocks > 1:
+            gather_sizes(runs, <np.uint32_t>(bounds[block] * runs.max_runs), run_end[block])
         n_roots[block + 1] = count_roots(runs.parent, <np.uint32_t>(bounds[block] * runs.max_runs), run_end[block])
     for block in range(n_blocks):
         n_roots[block + 1] += n_roots[block]
@@ -584,6 +655,14 @@ def _find_components(const VALUE[:, :, ::1] image, VALUE background, bint one_va
                     <np.uint32_t>n_roots[block])
 
     components.count = n_roots[n_blocks]
+    if with_sizes:
+        sizes = np.zeros(components.count, dtype=np.uint64)
+        for block in prange(n_blocks, num_threads=num_threads, nogil=True, schedule='static', chunksize=1):
+            add_sizes(runs, &sizes[0], <np.uint32_t>(bounds[block] * runs.max_runs), run_end[block])
+        for block in prange(1, n_blocks, num_threads=num_threads, nogil=True, schedule='static', chunksize=1):
+            add_sizes_across(runs, &sizes[0], <np.uint32_t>(bounds[block] * runs.max_runs), run_end[block])
+        components.sizes = np.asarray(sizes)
+
     return components
 
 
@@ -593,26 +672,3 @@ def _paint_components(LABEL[:, ::1] labeled, Components components, Py_ssize_t n
 
     for row in prange(components.runs.rows, num_threads=num_threads, nogil=True):
         paint_row(&labeled[row, 0], &components.runs, row)
-
-
-def _component_sizes(Components components) -> np.ndarray:
-    cdef np.uint64_t[::1] sizes = np.zeros(components.count, dtype=np.uint64)
-    cdef Runs* runs = &components.runs
-    cdef Py_ssize_t row, bundle, word
-    cdef np.uint64_t foreground, starts, todo
-    cdef np.uint32_t run
-    cdef int start
-
-    for row in range(runs.rows):
-        bundle = bundle_of(runs, row)
-        for word in range(runs.n_words):
-            foreground = runs.foreground[row * runs.n_words + word]
-            starts = runs.starts[bundle * runs.n_words + word]
-            todo = foreground & (starts | ~(foreground << 1))
-            while todo:
-                start = lowest_bit(todo)
-                run = run_at(runs, 64 * (bundle * runs.n_words + word) + start)
-                sizes[component_of(runs.parent, run) - 1] += stretch_stop(foreground, starts, start) - start
-                todo &= todo - 1
-
-    return np.asarray(sizes)

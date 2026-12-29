@@ -9,7 +9,7 @@ from skimage.measure import label as skimage_label
 
 from .backend import BackendLike, Cython, resolve_backend
 from .env import LABEL_MAX_NUM_THREADS
-from .src._label import _component_sizes, _find_components, _paint_components
+from .src._label import _find_components, _paint_components
 from .src._measure import _center_of_mass, _labeled_center_of_mass
 from .utils import get_c_contiguous_permutaion, inverse_permutation, normalize_num_threads
 
@@ -53,9 +53,9 @@ def _fast_label(
 
     volume = image.reshape((1,) * (3 - image.ndim) + image.shape)
     # Masks come in all types, and other images are told from them by the first few rows
-    components = _find_components(volume, background, True, connectivity, num_threads)
+    components = _find_components(volume, background, True, connectivity, return_sizes, num_threads)
     if components is None:
-        components = _find_components(volume, background, False, connectivity, num_threads)
+        components = _find_components(volume, background, False, connectivity, return_sizes, num_threads)
 
     num_components = components.count
     if dtype is None:
@@ -68,11 +68,7 @@ def _fast_label(
     labeled = np.zeros(image.shape, dtype=dtype)
     _paint_components(labeled.reshape(math.prod(image.shape[:-1]), image.shape[-1]), components, num_threads)
 
-    return (
-        np.transpose(labeled, inverse_permutation(permutation)),
-        num_components,
-        _component_sizes(components) if return_sizes else None,
-    )
+    return np.transpose(labeled, inverse_permutation(permutation)), num_components, components.sizes
 
 
 def label(
