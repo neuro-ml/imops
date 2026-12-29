@@ -45,11 +45,13 @@ def test_nonsquare_image(backend):
         radon(image, axes=(0, 1), backend=backend)
 
 
-def test_inverse_radon(backend):
+@pytest.mark.parametrize('dtype, decimal', [(np.float32, 1), (np.float64, 6)])
+@pytest.mark.parametrize('n_angles', [1, 2, 45, 179, 180])
+def test_inverse_radon(backend, dtype, decimal, n_angles):
     for slices in [1, 4]:
         for size in [40, 47, 64]:
             image = sample_ct(slices, size)
-            sinogram = sk_radon(image)
+            sinogram = sk_radon(image)[..., :n_angles].astype(dtype)
 
             ref = sk_iradon(sinogram)
             ref_0 = sk_iradon(sinogram[[0]])
@@ -59,14 +61,14 @@ def test_inverse_radon(backend):
 
             inv = inverse_radon(sinogram, axes=(1, 2), backend=backend)
 
-            almost_eq(ref, inv, 3)
+            almost_eq(ref, inv, decimal)
 
-            almost_eq(inv[:2], inverse_radon(sinogram[:2], axes=(1, 2), backend=backend))
-            almost_eq(inv[[0]], inverse_radon(sinogram[[0]], axes=(1, 2), backend=backend))
-            almost_eq(inv[0], inverse_radon(sinogram[0]))
+            almost_eq(inv[:2], inverse_radon(sinogram[:2], axes=(1, 2), backend=backend), decimal)
+            almost_eq(inv[[0]], inverse_radon(sinogram[[0]], axes=(1, 2), backend=backend), decimal)
+            almost_eq(inv[0], inverse_radon(sinogram[0]), decimal)
 
-            almost_eq(ref_0, inverse_radon(sinogram[[0]], axes=(1, 2), backend=backend), 3)
-            almost_eq(inv, np.stack(list(map(partial(inverse_radon, backend=backend), sinogram))), 3)
+            almost_eq(ref_0, inverse_radon(sinogram[[0]], axes=(1, 2), backend=backend), decimal)
+            almost_eq(inv, np.stack(list(map(partial(inverse_radon, backend=backend), sinogram))), decimal)
 
 
 def test_radon(backend):
