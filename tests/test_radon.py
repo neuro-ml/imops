@@ -51,7 +51,7 @@ def test_inverse_radon(backend, dtype, decimal, n_angles):
     for slices in [1, 4]:
         for size in [40, 47, 64]:
             image = sample_ct(slices, size)
-            sinogram = sk_radon(image)[..., :n_angles].astype(dtype)
+            sinogram = sk_radon(image, np.linspace(0, 180, n_angles, endpoint=False)).astype(dtype)
 
             ref = sk_iradon(sinogram)
             ref_0 = sk_iradon(sinogram[[0]])
