@@ -10,7 +10,7 @@ jobs:
   build_wheels:
     uses: ./.github/workflows/build-wheels.yml
     with:
-      pythons: '["cp310", "cp314"]'
+      pythons: 'cp310-* cp314-*'
 
   build_sdist:
     uses: ./.github/workflows/build-sdist.yml

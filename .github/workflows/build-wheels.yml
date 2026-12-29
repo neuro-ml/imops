@@ -12,8 +12,7 @@ jobs:
     strategy:
       matrix:
         os: [ ubuntu-24.04, windows-2022, macOS-15 ]
-        python: ${{ fromJSON(inputs.pythons) }}
-    name: Build ${{ matrix.python }} wheels on ${{ matrix.os }}
+    name: Build wheels on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -36,7 +35,7 @@ jobs:
         env:
           CIBW_ENVIRONMENT_MACOS: >
             CC="$(brew --prefix llvm)/bin/clang" CXX="$(brew --prefix llvm)/bin/clang++" MACOSX_DEPLOYMENT_TARGET=15.0
-          CIBW_BUILD: ${{ matrix.python }}-*
+          CIBW_BUILD: ${{ inputs.pythons }}
           CIBW_ARCHS_LINUX: x86_64
           CIBW_ARCHS_WINDOWS: AMD64
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
@@ -45,17 +44,20 @@ jobs:
           CIBW_TEST_COMMAND: pytest {project}/tests/test_cpu.py {project}/tests/test_fp_state.py
 
       # Needs ubuntu-24.04: its qemu-user-static is 8.2, which emulates AVX2. 22.04 has 6.2 without AVX2, 26.04 has no such package
-      - name: Run the wheel on CPUs without AVX and with AVX2
+      - name: Run the wheels on CPUs without AVX and with AVX2
         if: ${{ matrix.os == 'ubuntu-24.04' }}
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q qemu-user-static
-          docker run --rm -e CHECK -e PYTHON=/opt/python/${{ matrix.python }}-${{ matrix.python }}/bin/python \
+          docker run --rm -e CHECK \
             -v "$PWD/wheelhouse:/wheelhouse:ro" -v /usr/bin/qemu-x86_64-static:/usr/bin/qemu-x86_64-static:ro \
             quay.io/pypa/manylinux_2_28_x86_64 bash -euc '
-              $PYTHON -m pip install -q /wheelhouse/*.whl
-              qemu-x86_64-static -cpu Nehalem $PYTHON -c "$CHECK" x86-64-v2
-              qemu-x86_64-static -cpu Haswell $PYTHON -c "$CHECK" x86-64-v3
+              for wheel in /wheelhouse/*.whl; do
+                python=/opt/python/$(basename $wheel | cut -d- -f3,4)/bin/python
+                $python -m pip install -q $wheel
+                qemu-x86_64-static -cpu Nehalem $python -c "$CHECK" x86-64-v2
+                qemu-x86_64-static -cpu Haswell $python -c "$CHECK" x86-64-v3
+              done
             '
         env:
           CHECK: |
@@ -71,5 +73,5 @@ jobs:
       - name: Upload wheels
         uses: actions/upload-artifact@v4
         with:
-          name: wheels-${{ matrix.os }}-${{ matrix.python }}
+          name: wheels-${{ matrix.os }}
           path: ./wheelhouse/*.whl
