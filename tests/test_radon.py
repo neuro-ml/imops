@@ -45,7 +45,7 @@ def test_nonsquare_image(backend):
         radon(image, axes=(0, 1), backend=backend)
 
 
-@pytest.mark.parametrize('dtype, decimal', [(np.float32, 1), (np.float64, 6)])
+@pytest.mark.parametrize('dtype, decimal', [(np.float32, 2), (np.float64, 6)])
 @pytest.mark.parametrize('n_angles', [1, 2, 45, 179, 180])
 def test_inverse_radon(backend, dtype, decimal, n_angles):
     for slices in [1, 4]:
@@ -94,15 +94,16 @@ def test_radon(backend):
             almost_eq(sinogram, np.stack(list(map(partial(radon, backend=backend), image))), 3)
 
 
-def test_inverse_radon_fill_value(backend):
-    sinogram = sk_radon(sample_ct(4, 64))
-    radius = sinogram.shape[1] // 2
-    squared = np.arange(-radius, sinogram.shape[1] - radius) ** 2
-    outside = squared[:, None] + squared[None, :] > radius**2
+@pytest.mark.parametrize('size', [40, 47, 64])
+def test_inverse_radon_fill_value(backend, size):
+    sinogram = sk_radon(sample_ct(4, size))
+    squared = np.arange(-(size // 2), size - size // 2) ** 2
+    outside = squared[:, None] + squared[None, :] > (size // 2) ** 2
 
-    reconstructed = inverse_radon(sinogram, axes=(1, 2), fill_value=-1000, backend=backend)
+    reconstructed = inverse_radon(sinogram, axes=(1, 2), backend=backend)
+    filled = inverse_radon(sinogram, axes=(1, 2), fill_value=-1000, backend=backend)
 
-    assert (reconstructed[:, outside] == -1000).all()
+    np.testing.assert_array_equal(filled, np.where(outside, -1000, reconstructed))
 
 
 def test_inverse_radon_num_threads(backend):
